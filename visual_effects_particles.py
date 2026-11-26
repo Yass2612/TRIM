@@ -12,10 +12,11 @@ class SilhouetteParticlesEffect:
     - Genera partículas luminosas que caen por gravedad (o flotan) y se apagan.
     """
 
-    def __init__(self, spawn_rate=35, gravity=0.45, max_particles=400):
-        self.spawn_rate = spawn_rate
+    def __init__(self, spawn_rate=35, gravity=0.45, max_particles=400, particle_color=(50, 220, 255)):
+        self.spawn_rate = max(1, int(spawn_rate))
         self.gravity = gravity
-        self.max_particles = max_particles
+        self.max_particles = max(1, int(max_particles))
+        self.particle_color = tuple(int(np.clip(channel, 0, 255)) for channel in particle_color)
         self.prev_mask = None
         # Cada partícula: [x, y, vx, vy, vida (1.0 a 0.0)]
         self.particles = np.empty((0, 5), dtype=np.float32)
@@ -77,11 +78,7 @@ class SilhouetteParticlesEffect:
             for x, y, _, _, life in self.particles:
                 px, py = int(x), int(y)
                 # Color transición: blanco/amarillo -> naranja -> rojo
-                color = (
-                    int(50 * life),
-                    int(220 * life),
-                    255,
-                )
+                color = tuple(int(channel * life) for channel in self.particle_color)
                 radius = max(1, int(3 * life))
                 cv2.circle(canvas, (px, py), radius, color, -1, lineType=cv2.LINE_AA)
                 cv2.circle(alpha_layer, (px, py), radius + 1, float(life), -1)
