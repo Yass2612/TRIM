@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import sys
 import time
 import tkinter as tk
@@ -56,6 +57,9 @@ class VideoInterface:
         self.preview_image = None
         self.current_frame = None
         self.video_writer = None
+        self.recording_fps = 30.0
+        self._recording_started_at: float | None = None
+        self._recording_frames_written = 0
         self._last_frame_id = None
 
         self.key_to_label = {k: v for v, k in self.EFFECT_ITEMS if k is not None}
@@ -510,19 +514,38 @@ class VideoInterface:
             return
 
         h, w = self.current_frame.shape[:2]
-        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (w, h))
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), self.recording_fps, (w, h))
         if writer.isOpened():
             self.video_writer = writer
             self._recording_path = path
+            self._recording_started_at = time.perf_counter()
+            self._recording_frames_written = 0
             self.recording_status.set("● Grabando")
             self.record_button.configure(text="Detener grabación", bg="#7f3039")
+            self._write_recording_frame()
+        else:
+            writer.release()
+            messagebox.showerror("Error de grabación", "No se pudo crear el archivo de vídeo.")
 
     def _stop_recording(self):
         if self.video_writer is not None:
             self.video_writer.release()
             self.video_writer = None
+            self._recording_started_at = None
+            self._recording_frames_written = 0
             self.recording_status.set(f"Grabada: {Path(self._recording_path).name}")
             self.record_button.configure(text="Iniciar grabación", bg="#bd4651")
+
+    def _write_recording_frame(self):
+        if self.video_writer is None or self.current_frame is None or self._recording_started_at is None:
+            return
+
+        elapsed = max(0.0, time.perf_counter() - self._recording_started_at)
+        target_frames = max(1, math.ceil(elapsed * self.recording_fps - 1e-9))
+        frames_due = target_frames - self._recording_frames_written
+        for _ in range(frames_due):
+            self.video_writer.write(self.current_frame)
+        self._recording_frames_written = target_frames
 
     def _update_preview(self):
         if self.engine is not None:
@@ -538,9 +561,6 @@ class VideoInterface:
                 
                 self.current_frame = processed
                 self._last_frame_id = frame_id
-
-                if self.video_writer is not None:
-                    self.video_writer.write(processed)
 
                 self._fps_frames += 1
                 now = time.perf_counter()
@@ -558,6 +578,8 @@ class VideoInterface:
                 if encoded:
                     self.preview_image = tk.PhotoImage(data=base64.b64encode(png_frame).decode("ascii"), format="png")
                     self.preview.configure(image=self.preview_image, text="")
+
+            self._write_recording_frame()
 
         self.root.after(20, self._update_preview)
 
