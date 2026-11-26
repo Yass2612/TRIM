@@ -7,13 +7,33 @@ from silhouette_tracker import SilhouetteTracker
 
 
 class SilhouetteTrailEffect:
-    def __init__(self, trail_length=12, decay=0.78):
+    def __init__(
+        self,
+        trail_length=12,
+        decay=0.78,
+        silhouette_shadow=0.92,
+        trail_shadow=0.0,
+        trail_outline=0.75,
+    ):
         """
         Efecto sombra a contraluz con estela fantasmal en los bordes,
         manteniendo intacto el fondo real de la cámara.
+
+        :param trail_length: nº de frames que recuerda la estela.
+        :param decay: desvanecimiento de la estela por frame (0-1).
+        :param silhouette_shadow: cuánto se oscurece la silueta ACTUAL
+            (0 = no se toca, 0.92 = casi negra, el "contraluz").
+        :param trail_shadow: cuánto se oscurece el rastro que deja la silueta
+            en las posiciones anteriores. Es lo que ensucia el fondo: con 0 el
+            fondo queda intacto (antes estaba fijo en 0.35).
+        :param trail_outline: intensidad de la estela luminosa de los bordes
+            (0 = sin estela).
         """
         self.trail_length = trail_length
         self.decay = decay
+        self.silhouette_shadow = silhouette_shadow
+        self.trail_shadow = trail_shadow
+        self.trail_outline = trail_outline
         self.masks = deque(maxlen=trail_length)
         self.outlines = deque(maxlen=trail_length)
         self.tracker = SilhouetteTracker()
@@ -53,12 +73,16 @@ class SilhouetteTrailEffect:
             if age == 0:
                 continue  # El frame actual va por separado como sombra principal
             weight = self.decay**age
-            np.maximum(ghost_shadow, m * weight * 0.35, out=ghost_shadow)
-            np.maximum(ghost_outline, o * weight * 0.75, out=ghost_outline)
+            if self.trail_shadow > 0:  # con 0 nos ahorramos este cálculo
+                np.maximum(ghost_shadow, m * weight * self.trail_shadow, out=ghost_shadow)
+            np.maximum(ghost_outline, o * weight * self.trail_outline, out=ghost_outline)
 
         # 4. Composición sobre el fondo real:
-        #    - Sombra muy oscura en la silueta actual (92 % negro) + rastro tenue
-        darkness = np.clip(np.maximum(current_alpha * 0.92, ghost_shadow), 0.0, 1.0)
+        #    - Sombra en la silueta actual (contraluz) + rastro de sombra opcional
+        darkness = current_alpha * self.silhouette_shadow
+        if self.trail_shadow > 0:
+            darkness = np.maximum(darkness, ghost_shadow)
+        darkness = np.clip(darkness, 0.0, 1.0)
         result = frame.astype(np.float32) * (1.0 - darkness[..., None])
 
         #    - Añadir el halo/estela blanquecina translúcida de los movimientos previos
@@ -83,6 +107,8 @@ def run_effect(engine):
 
     cv2.namedWindow("Captura - Motor", cv2.WINDOW_NORMAL)
     cv2.namedWindow("Silueta con estela", cv2.WINDOW_NORMAL)
+    print("[INFO] 's' sombra de la silueta | 'd' sombra del rastro | "
+          "'r' reiniciar | 'q' salir")
 
     try:
         while True:
@@ -104,6 +130,12 @@ def run_effect(engine):
                 effect.reset()
                 last_processed_frame = None
                 processed = None
+            if key == ord("s"):
+                effect.silhouette_shadow = 0.0 if effect.silhouette_shadow > 0 else 0.92
+                print(f"[INFO] Sombra de la silueta: {effect.silhouette_shadow}")
+            if key == ord("d"):
+                effect.trail_shadow = 0.0 if effect.trail_shadow > 0 else 0.35
+                print(f"[INFO] Sombra del rastro: {effect.trail_shadow}")
     finally:
         cv2.destroyAllWindows()
 
