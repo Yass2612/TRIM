@@ -6,7 +6,7 @@ import numpy as np
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
 from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
-from silhouette_tracker import SilhouetteTracker
+from .silhouette_tracker import SilhouetteTracker
 
 
 class SilhouetteTripleEffect:

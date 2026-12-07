@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import math
 import sys
 import time
@@ -11,14 +10,13 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 from typing import TYPE_CHECKING
 
 import cv2
+from PIL import Image, ImageTk
 
-# Importación corregida apuntando a la carpeta Motor_Y_Captura
-try:
-    from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
-except ImportError:
-    # Por si están en otra carpeta
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
 
 if TYPE_CHECKING:
     from combinador_efectos import EffectPipeline
@@ -35,13 +33,11 @@ class VideoInterface:
         ("Neón", "neon"),
         ("Triplicada", "triple"),
         ("Inversión", "inversion"),
-        ("Strobe", "strobe"),
         ("Calor", "calor"),
         ("Cómic", "comic"),
         ("Desfase Temporal", "desfase"),
         ("Chispas / Partículas", "particulas"),
         ("Retrato Bokeh", "bokeh"),
-        ("Fondo Virtual", "fondo"),
         ("Pixelado", "pixel"),
         ("Aura Energía", "aura"),
     ]
@@ -88,7 +84,7 @@ class VideoInterface:
         self._build_layout()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self._start_camera()
-        self.root.after(20, self._update_preview)
+        self.root.after(1, self._update_preview)
 
     def _configure_style(self):
         style = ttk.Style()
@@ -288,11 +284,11 @@ class VideoInterface:
                 self._add_effect_slider("Tamaño del píxel", "pixel_size", 2, 40, "px", integer=True)
             else:
                 self._add_effect_slider("Grosor del contorno", "line_thickness", 0, 12, "px", integer=True)
-        elif key == "strobe":
-            self._add_effect_slider("Intervalo de captura", "capture_interval", 5, 45, "frames", integer=True)
         elif key == "estela":
             self._add_effect_slider("Longitud de estela", "trail_length", 2, 40, "frames", integer=True)
             self._add_effect_slider("Desvanecimiento", "decay", 0.3, 0.98, "", integer=False)
+            self._add_effect_slider("Sombra silueta", "silhouette_shadow", 0.0, 1.0, "", integer=False)
+            self._add_effect_slider("Sombra rastro", "trail_shadow", 0.0, 1.0, "", integer=False)
         elif key == "neon":
             self._add_effect_slider("Grosor del neón", "line_thickness", 1, 12, "px", integer=True)
             self._add_effect_slider("Relleno", "fill_strength", 0, 0.4, "", integer=False)
@@ -321,8 +317,6 @@ class VideoInterface:
             self.particle_color_button.pack(side="right")
         elif key == "bokeh":
             self._add_effect_slider("Desenfoque del fondo", "blur_strength", 3, 65, "px", integer=True)
-        elif key == "fondo":
-            self._add_effect_slider("Grosor de la rejilla", "line_thickness", 1, 8, "px", integer=True)
         elif key == "aura":
             self._add_effect_slider("Tamaño del aura", "aura_size", 3, 61, "px", integer=True)
 
@@ -359,12 +353,10 @@ class VideoInterface:
         setattr(effect, attribute, value)
         if attribute == "trail_length":
             effect.trail_length = max(2, int(value))
-            effect.masks = deque(effect.masks, maxlen=effect.trail_length)
-            effect.outlines = deque(effect.outlines, maxlen=effect.trail_length)
         elif attribute == "delay_frames":
             effect.delay_frames = max(1, int(value))
             effect.history = deque(effect.history, maxlen=effect.delay_frames + 1)
-        if attribute == "max_particles" and len(effect.particles) > value:
+        elif attribute == "max_particles" and len(effect.particles) > value:
             effect.particles = effect.particles[-value:]
 
     def _choose_particle_color(self):
@@ -548,6 +540,7 @@ class VideoInterface:
         self._recording_frames_written = target_frames
 
     def _update_preview(self):
+        t0 = time.perf_counter()
         if self.engine is not None:
             frame_id, frame = self.engine.get_latest_frame_with_id()
             if frame is not None and frame_id != self._last_frame_id:
@@ -558,7 +551,7 @@ class VideoInterface:
 
                 if self.mirror_enabled.get():
                     processed = cv2.flip(processed, 1)
-                
+
                 self.current_frame = processed
                 self._last_frame_id = frame_id
 
@@ -571,17 +564,24 @@ class VideoInterface:
                     self._fps_frames = 0
                     self._fps_started = now
 
-                self.performance_text.set(f"Buffer: {len(self.engine.get_buffer_as_array())}/30")
+                if hasattr(self.engine, "get_buffer_size"):
+                    buf_len = self.engine.get_buffer_size()
+                else:
+                    with self.engine.lock:
+                        buf_len = len(self.engine.buffer)
+                self.performance_text.set(f"Buffer: {buf_len}/30")
                 self.fps_text.set(f"{self._display_fps:.0f} FPS · {processed.shape[1]} × {processed.shape[0]}")
 
-                encoded, png_frame = cv2.imencode(".png", processed)
-                if encoded:
-                    self.preview_image = tk.PhotoImage(data=base64.b64encode(png_frame).decode("ascii"), format="png")
-                    self.preview.configure(image=self.preview_image, text="")
+                # Renderizado directo BGR -> RGB -> ImageTk (elimina ~11-15 ms de PNG+Base64)
+                rgb = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
+                self.preview_image = ImageTk.PhotoImage(image=Image.fromarray(rgb))
+                self.preview.configure(image=self.preview_image, text="")
 
             self._write_recording_frame()
 
-        self.root.after(20, self._update_preview)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        next_delay = max(1, int(33.3 - elapsed_ms))
+        self.root.after(next_delay, self._update_preview)
 
     def _close(self):
         self._stop_recording()

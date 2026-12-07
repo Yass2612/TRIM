@@ -24,49 +24,49 @@ class EffectSpec:
 
 
 EFFECT_REGISTRY = {
-    "neon": EffectSpec("Neón", "Efecto_Neon", "SilhouetteNeonEffect"),
-    "estela": EffectSpec("Estela", "visual_effects", "SilhouetteTrailEffect"),
+    "neon": EffectSpec("Neón", "efectos.Efecto_Neon", "SilhouetteNeonEffect"),
+    "estela": EffectSpec("Estela", "efectos.visual_effects", "SilhouetteTrailEffect"),
     "triple": EffectSpec(
-        "Triplicada", "visual_effects_triple", "SilhouetteTripleEffect",
+        "Triplicada", "efectos.visual_effects_triple", "SilhouetteTripleEffect",
         {"offset_x": 150, "decay": 0.70},
     ),
     "inversion": EffectSpec(
-        "Inversión", "visual_effects_inversion_silueta",
+        "Inversión", "efectos.visual_effects_inversion_silueta",
         "SilhouetteInvertBodyEffect",
         {"mode": "body", "line_thickness": 2},
     ),
     "strobe": EffectSpec(
-        "Strobe", "visual_effects_strobe",
+        "Strobe", "efectos.visual_effects_strobe",
         "SilhouetteStrobeFreezeEffect",
         {"capture_interval": 24, "max_echoes": 5},
     ),
-    "calor": EffectSpec("Calor", "visual_effects_heatmap", "SilhouetteHeatmapEffect"),
-    "comic": EffectSpec("Cómic", "visual_effects_comic", "SilhouetteComicEffect"),
+    "calor": EffectSpec("Calor", "efectos.visual_effects_heatmap", "SilhouetteHeatmapEffect"),
+    "comic": EffectSpec("Cómic", "efectos.visual_effects_comic", "SilhouetteComicEffect"),
     "desfase": EffectSpec(
-        "Desfase", "visual_effects_time_displacement",
+        "Desfase", "efectos.visual_effects_time_displacement",
         "SilhouetteTimeDisplacementEffect",
         {"delay_frames": 12},
     ),
-    "particulas": EffectSpec("Chispas", "visual_effects_particles", "SilhouetteParticlesEffect"),
+    "particulas": EffectSpec("Chispas", "efectos.visual_effects_particles", "SilhouetteParticlesEffect"),
     "bokeh": EffectSpec(
-        "Retrato", "visual_effects_bokeh",
+        "Retrato", "efectos.visual_effects_bokeh",
         "SilhouetteBokehEffect",
         {"blur_strength": 35},
     ),
-    "fondo": EffectSpec("Fondo Virtual", "visual_effects_virtual_bg", "SilhouetteVirtualBgEffect"),
+    "fondo": EffectSpec("Fondo Virtual", "efectos.visual_effects_virtual_bg", "SilhouetteVirtualBgEffect"),
     "pixel": EffectSpec(
-        "Pixelado", "visual_effects_pixel_aura",
+        "Pixelado", "efectos.visual_effects_pixel_aura",
         "SilhouettePixelEffect",
         {"pixel_size": 14, "mode": "body"},
     ),
-    "aura": EffectSpec("Aura", "visual_effects_pixel_aura", "SilhouetteEnergyAuraEffect"),
+    "aura": EffectSpec("Aura", "efectos.visual_effects_pixel_aura", "SilhouetteEnergyAuraEffect"),
 }
 
 
 class SharedSilhouetteTracker:
     def __init__(self, tracker=None):
         if tracker is None:
-            from silhouette_tracker import SilhouetteTracker
+            from efectos.silhouette_tracker import SilhouetteTracker
             tracker = SilhouetteTracker()
         self._tracker = tracker
         self._mask = None

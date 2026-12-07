@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 
 from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
-from silhouette_tracker import SilhouetteTracker
+from .silhouette_tracker import SilhouetteTracker
 
 
 class SilhouetteNeonEffect:
