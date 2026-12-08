@@ -35,11 +35,6 @@ EFFECT_REGISTRY = {
         "SilhouetteInvertBodyEffect",
         {"mode": "body", "line_thickness": 2},
     ),
-    "strobe": EffectSpec(
-        "Strobe", "efectos.visual_effects_strobe",
-        "SilhouetteStrobeFreezeEffect",
-        {"capture_interval": 24, "max_echoes": 5},
-    ),
     "calor": EffectSpec("Calor", "efectos.visual_effects_heatmap", "SilhouetteHeatmapEffect"),
     "comic": EffectSpec("Cómic", "efectos.visual_effects_comic", "SilhouetteComicEffect"),
     "desfase": EffectSpec(
@@ -53,7 +48,6 @@ EFFECT_REGISTRY = {
         "SilhouetteBokehEffect",
         {"blur_strength": 35},
     ),
-    "fondo": EffectSpec("Fondo Virtual", "efectos.visual_effects_virtual_bg", "SilhouetteVirtualBgEffect"),
     "pixel": EffectSpec(
         "Pixelado", "efectos.visual_effects_pixel_aura",
         "SilhouettePixelEffect",
@@ -95,6 +89,8 @@ class Slot:
 
 
 class EffectPipeline:
+    FULL_FRAME_EFFECTS = {"bokeh", "calor", "comic", "inversion"}
+
     def __init__(self, chain=(), tracker=None):
         self.shared = SharedSilhouetteTracker(tracker)
         self.slots: list[Slot] = []
@@ -159,7 +155,12 @@ class EffectPipeline:
         effect.reset()
         slot = Slot(key, effect, float(np.clip(opacity, 0.0, 1.0)))
         if index is None:
-            self.slots.append(slot)
+            # Colocar efectos opacos (alpha=255) al principio para que no tapen capas transparentes
+            if key in self.FULL_FRAME_EFFECTS:
+                insert_pos = sum(1 for s in self.slots if s.key in self.FULL_FRAME_EFFECTS)
+                self.slots.insert(insert_pos, slot)
+            else:
+                self.slots.append(slot)
         else:
             self.slots.insert(index, slot)
         return slot
@@ -206,11 +207,15 @@ class EffectPipeline:
             return np.ascontiguousarray(overlay_bgr)
 
         if alpha_u8 is None:
-            alpha = np.float32(opacity)
-        else:
-            alpha = (alpha_u8.astype(np.float32) * (opacity / 255.0))[..., None]
-        base_f = base.astype(np.float32)
-        out = base_f + (overlay_bgr.astype(np.float32) - base_f) * alpha
+            return cv2.addWeighted(overlay_bgr, float(opacity), base, 1.0 - float(opacity), 0)
+
+        # Mezcla entera en uint16 (evita múltiples arrays temporales float32 de 480x640x3)
+        a = alpha_u8.astype(np.uint16)
+        if opacity < 1.0:
+            a = (a * int(opacity * 256)) >> 8
+        a = a[..., None]
+        inv_a = 255 - a
+        out = (base.astype(np.uint16) * inv_a + overlay_bgr.astype(np.uint16) * a + 128) >> 8
         return out.astype(np.uint8)
 
     def apply(self, frame):
@@ -234,11 +239,13 @@ class EffectPipeline:
         return cv2.cvtColor(running, cv2.COLOR_BGR2BGRA)
 
 
-SHORTCUT_KEYS = "123456789abcd"
+SHORTCUT_KEYS = "123456789ab"
+
 
 def _ascii(text):
     text = text.replace("→", ">")
     return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+
 
 def _draw_hud(image, pipeline, ms):
     h, w = image.shape[:2]
@@ -254,14 +261,15 @@ def _draw_hud(image, pipeline, ms):
         for i, spec in enumerate(EFFECT_REGISTRY.values())
         if i < len(SHORTCUT_KEYS)
     ]
-    row1 = "  ".join(items[:5])
-    row2 = "  ".join(items[5:10])
-    row3 = "  ".join(items[10:]) + " | +/- opac | x vaciar | r reset | q salir"
+    row1 = "  ".join(items[:4])
+    row2 = "  ".join(items[4:8])
+    row3 = "  ".join(items[8:]) + " | +/- opac | x vaciar | r reset | q salir"
 
     cv2.putText(image, row1, (10, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (200, 200, 200), 1, cv2.LINE_AA)
     cv2.putText(image, row2, (10, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (200, 200, 200), 1, cv2.LINE_AA)
     cv2.putText(image, row3, (10, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (200, 200, 200), 1, cv2.LINE_AA)
     return image
+
 
 def run_combiner(engine, initial_chain=()):
     pipeline = EffectPipeline(initial_chain)
@@ -275,7 +283,7 @@ def run_combiner(engine, initial_chain=()):
 
     cv2.namedWindow("Captura Original", cv2.WINDOW_NORMAL)
     cv2.namedWindow("Combinador", cv2.WINDOW_NORMAL)
-    print("[INFO] Pulsa 1-9 / a-d para activar o desactivar efectos en cadena.")
+    print("[INFO] Pulsa 1-9 / a-b para activar o desactivar efectos en cadena.")
 
     try:
         while True:
@@ -316,6 +324,7 @@ def run_combiner(engine, initial_chain=()):
     finally:
         cv2.destroyAllWindows()
 
+
 def main():
     parser = argparse.ArgumentParser(description="Combina efectos de silueta en directo.")
     parser.add_argument("effects", nargs="*", help=f"Cadena inicial, disponibles: {', '.join(EFFECT_REGISTRY)}")
@@ -326,14 +335,14 @@ def main():
     if unknown:
         parser.error(f"efectos desconocidos: {unknown}")
 
-    # Importación corregida apuntando a la carpeta Motor_Y_Captura
     from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
-    
+
     engine = VideoEngineThreaded(src=args.camera, width=640, height=480, buffer_size=30).start()
     try:
         run_combiner(engine, args.effects)
     finally:
         engine.stop()
+
 
 if __name__ == "__main__":
     main()

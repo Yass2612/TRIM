@@ -1,4 +1,3 @@
-from collections import deque
 import cv2
 import numpy as np
 
@@ -16,86 +15,65 @@ class SilhouetteTrailEffect:
         trail_outline=0.75,
     ):
         """
-        Efecto sombra a contraluz con estela fantasmal en los bordes,
+        Efecto sombra a contraluz con estela fantasmal en los bordes en O(1),
         manteniendo intacto el fondo real de la cámara.
-
-        :param trail_length: nº de frames que recuerda la estela.
-        :param decay: desvanecimiento de la estela por frame (0-1).
-        :param silhouette_shadow: cuánto se oscurece la silueta ACTUAL
-            (0 = no se toca, 0.92 = casi negra, el "contraluz").
-        :param trail_shadow: cuánto se oscurece el rastro que deja la silueta
-            en las posiciones anteriores. Es lo que ensucia el fondo: con 0 el
-            fondo queda intacto (antes estaba fijo en 0.35).
-        :param trail_outline: intensidad de la estela luminosa de los bordes
-            (0 = sin estela).
         """
         self.trail_length = trail_length
         self.decay = decay
         self.silhouette_shadow = silhouette_shadow
         self.trail_shadow = trail_shadow
         self.trail_outline = trail_outline
-        self.masks = deque(maxlen=trail_length)
-        self.outlines = deque(maxlen=trail_length)
+        self.acc_shadow = None
+        self.acc_outline = None
+        self._grad_kernel = np.ones((3, 3), np.uint8)
         self.tracker = SilhouetteTracker()
 
     def reset(self):
         """Reinicia el tracker y limpia el historial de estelas."""
         self.tracker.reset()
-        self.masks.clear()
-        self.outlines.clear()
+        self.acc_shadow = None
+        self.acc_outline = None
 
     def apply(self, frame):
-        """
-        Aplica la sombra oscura en la silueta actual y una estela luminosa
-        translúcida en los bordes de los fotogramas anteriores.
-        :return: Imagen procesada BGRA uint8 del mismo tamaño que el frame.
-        """
         # 1. Máscara suavizada de la silueta actual (0.0 a 1.0)
         foreground = self.tracker.process_frame(frame)
-        current_alpha = foreground.astype(np.float32) / 255.0
+        current_alpha = foreground.astype(np.float32) * (1.0 / 255.0)
 
         # 2. Extraer el borde fino de la silueta actual para la estela etérea
-        grad = cv2.morphologyEx(
-            foreground, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)
-        )
-        grad = cv2.GaussianBlur(grad, (5, 5), 0).astype(np.float32) / 255.0
+        grad = cv2.morphologyEx(foreground, cv2.MORPH_GRADIENT, self._grad_kernel)
+        grad = cv2.GaussianBlur(grad, (5, 5), 0).astype(np.float32) * (1.0 / 255.0)
 
-        self.masks.append(current_alpha)
-        self.outlines.append(grad)
+        if self.acc_shadow is None or self.acc_shadow.shape != current_alpha.shape:
+            self.acc_shadow = np.zeros_like(current_alpha)
+            self.acc_outline = np.zeros_like(current_alpha)
 
-        # 3. Acumular rastro suave de sombra y estela de contorno con decaimiento
-        ghost_shadow = np.zeros_like(current_alpha)
-        ghost_outline = np.zeros_like(current_alpha)
+        # 3. Decaimiento recursivo O(1) sin recorrer historial de N frames
+        effective_decay = min(0.98, self.decay * (1.0 - 1.0 / max(2, self.trail_length * 2)))
+        self.acc_shadow *= effective_decay
+        self.acc_outline *= effective_decay
 
-        for age, (m, o) in enumerate(
-            zip(reversed(self.masks), reversed(self.outlines))
-        ):
-            if age == 0:
-                continue  # El frame actual va por separado como sombra principal
-            weight = self.decay**age
-            if self.trail_shadow > 0:  # con 0 nos ahorramos este cálculo
-                np.maximum(ghost_shadow, m * weight * self.trail_shadow, out=ghost_shadow)
-            np.maximum(ghost_outline, o * weight * self.trail_outline, out=ghost_outline)
+        ghost_shadow = self.acc_shadow * self.trail_shadow
+        ghost_outline = self.acc_outline * self.trail_outline
 
-        # 4. Composición sobre el fondo real:
-        #    - Sombra en la silueta actual (contraluz) + rastro de sombra opcional
+        # Guardar fotograma actual en los acumuladores para el siguiente frame
+        np.maximum(self.acc_shadow, current_alpha, out=self.acc_shadow)
+        np.maximum(self.acc_outline, grad, out=self.acc_outline)
+
+        # 4. Composición sobre el fondo real
         darkness = current_alpha * self.silhouette_shadow
         if self.trail_shadow > 0:
-            darkness = np.maximum(darkness, ghost_shadow)
-        darkness = np.clip(darkness, 0.0, 1.0)
+            np.maximum(darkness, ghost_shadow, out=darkness)
+        np.clip(darkness, 0.0, 1.0, out=darkness)
+
         result = frame.astype(np.float32) * (1.0 - darkness[..., None])
 
-        #    - Añadir el halo/estela blanquecina translúcida de los movimientos previos
+        outline_mix = ghost_outline * 0.55
         ghost_tint = np.array([225.0, 230.0, 235.0], dtype=np.float32)
-        result = result * (1.0 - ghost_outline[..., None] * 0.55) + (
-            ghost_tint * (ghost_outline[..., None] * 0.55)
-        )
+        result = result * (1.0 - outline_mix[..., None]) + ghost_tint * outline_mix[..., None]
 
         output_bgr = np.clip(result, 0, 255).astype(np.uint8)
-
-        # 5. Canal alfa (dónde actúa el efecto) para el deslizador de interfaz_prueba.py
         effect_mask = np.clip(np.maximum(darkness, ghost_outline), 0.0, 1.0)
-        alpha = (effect_mask * 255).astype(np.uint8)
+        alpha = (effect_mask * 255.0).astype(np.uint8)
 
         return np.dstack((output_bgr, alpha))
 
@@ -107,8 +85,7 @@ def run_effect(engine):
 
     cv2.namedWindow("Captura - Motor", cv2.WINDOW_NORMAL)
     cv2.namedWindow("Silueta con estela", cv2.WINDOW_NORMAL)
-    print("[INFO] 's' sombra de la silueta | 'd' sombra del rastro | "
-          "'r' reiniciar | 'q' salir")
+    print("[INFO] 's' sombra de la silueta | 'd' sombra del rastro | 'r' reiniciar | 'q' salir")
 
     try:
         while True:
@@ -141,9 +118,7 @@ def run_effect(engine):
 
 
 def main():
-    engine = VideoEngineThreaded(
-        src=0, width=640, height=480, buffer_size=30
-    ).start()
+    engine = VideoEngineThreaded(src=0, width=640, height=480, buffer_size=30).start()
     try:
         run_effect(engine)
     finally:

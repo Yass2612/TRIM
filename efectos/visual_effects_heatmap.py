@@ -8,7 +8,7 @@ from .silhouette_tracker import SilhouetteTracker
 class SilhouetteHeatmapEffect:
     """
     Efecto Cámara Térmica / Mapa de Calor:
-    - Silueta humana renderizada con paleta térmica (frío a caliente).
+    - Silueta humana renderizada con paleta térmica normalizada solo sobre la persona.
     - Fondo transformado en visión nocturna oscura para máximo contraste.
     """
 
@@ -33,24 +33,34 @@ class SilhouetteHeatmapEffect:
         h, w = frame.shape[:2]
         raw_mask = self.tracker.process_frame(frame)
         mask = self._as_uint8_mask(raw_mask)
-        alpha_f = (mask.astype(np.float32) / 255.0)[..., None]
+        alpha_f = (mask.astype(np.float32) * (1.0 / 255.0))[..., None]
 
-        # 1. Convertir frame a escala de grises y suavizar para simular radiación térmica
+        # 1. Escala de grises y suavizado térmico
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         if self.thermal_blur > 1:
             gray_smooth = cv2.GaussianBlur(gray, (self.thermal_blur, self.thermal_blur), 0)
         else:
             gray_smooth = gray
 
-        # Aumentar contraste térmico dentro de la silueta
-        gray_norm = cv2.normalize(gray_smooth, None, 0, 255, cv2.NORM_MINMAX)
+        # Normalización térmica restringida a la silueta (percentiles 2-98 frente a extremos aislados)
+        person_pixels = gray_smooth[mask > 0]
+        if person_pixels.size > 0:
+            lo, hi = np.percentile(person_pixels, (2, 98))
+            if hi > lo:
+                scaled = (gray_smooth.astype(np.float32) - lo) * (255.0 / (hi - lo))
+                gray_norm = np.clip(scaled, 0, 255).astype(np.uint8)
+            else:
+                gray_norm = gray_smooth
+        else:
+            gray_norm = gray_smooth
+
         thermal_body = cv2.applyColorMap(gray_norm, self.colormap).astype(np.float32)
 
         # 2. Fondo en modo visión nocturna fría (azulado oscuro)
         night_bg = np.zeros_like(frame, dtype=np.float32)
-        night_bg[..., 0] = gray * 0.45  # Canal Azul
-        night_bg[..., 1] = gray * 0.20  # Canal Verde
-        night_bg[..., 2] = gray * 0.10  # Canal Rojo
+        night_bg[..., 0] = gray * 0.45
+        night_bg[..., 1] = gray * 0.20
+        night_bg[..., 2] = gray * 0.10
 
         # 3. Combinar silueta térmica y fondo frío
         combined = thermal_body * alpha_f + night_bg * (1.0 - alpha_f)

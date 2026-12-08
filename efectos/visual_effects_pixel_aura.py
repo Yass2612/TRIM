@@ -32,19 +32,16 @@ class SilhouettePixelEffect:
         raw_mask = self.tracker.process_frame(frame)
         mask = self._as_uint8_mask(raw_mask)
 
-        # Reducir y ampliar con interpolación Nearest-Neighbor para crear bloques cuadrados
+        # Reducir con promediado de área (sin aliasing) y ampliar con Nearest-Neighbor
         small_w = max(1, w // self.pixel_size)
         small_h = max(1, h // self.pixel_size)
-        tiny = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_LINEAR)
+        tiny = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA)
         pixelated = cv2.resize(tiny, (w, h), interpolation=cv2.INTER_NEAREST)
 
         active_mask = mask if self.mode == "body" else cv2.bitwise_not(mask)
-        alpha_f = (active_mask.astype(np.float32) / 255.0)[..., None]
-
-        combined = pixelated.astype(np.float32) * alpha_f + frame.astype(np.float32) * (1.0 - alpha_f)
 
         out = np.empty((h, w, 4), dtype=np.uint8)
-        out[..., :3] = np.clip(combined, 0, 255).astype(np.uint8)
+        out[..., :3] = pixelated
         out[..., 3] = active_mask
         return out
 
@@ -52,7 +49,7 @@ class SilhouettePixelEffect:
 class SilhouetteEnergyAuraEffect:
     """
     Efecto Aura de Energía / Fuego:
-    - Dilata la silueta y aplica distorsión ondulada ascendente con tonos eléctricos/fuego.
+    - Dilata la silueta y aplica distorsión ondulada ascendente con cv2.remap vectorial.
     """
 
     def __init__(self, aura_size=25, color_inner=(0, 255, 255), color_outer=(0, 80, 255)):
@@ -60,6 +57,8 @@ class SilhouetteEnergyAuraEffect:
         self.color_inner = np.array(color_inner, dtype=np.float32)
         self.color_outer = np.array(color_outer, dtype=np.float32)
         self.tick = 0
+        self._grid_x = None
+        self._grid_y = None
         self.tracker = SilhouetteTracker()
 
     def reset(self):
@@ -79,24 +78,24 @@ class SilhouetteEnergyAuraEffect:
         raw_mask = self.tracker.process_frame(frame)
         mask = self._as_uint8_mask(raw_mask)
 
-        # Dilatar máscara para crear el halo exterior
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (self.aura_size, self.aura_size))
+        ksize = max(3, int(self.aura_size) | 1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
         dilated = cv2.dilate(mask, kernel, iterations=1)
 
-        # Desplazar hacia arriba y aplicar onda sinusoidal horizontal
+        # Desplazar hacia arriba y aplicar onda sinusoidal con cv2.remap (sin bucle Python)
         M = np.float32([[1, 0, 0], [0, 1, -10]])
         shifted = cv2.warpAffine(dilated, M, (w, h), borderValue=0)
 
-        rows = np.arange(h, dtype=np.float32)
-        wave = (np.sin(rows * 0.12 + self.tick * 0.35) * 6.0).astype(np.int32)
-        wavy_aura = np.zeros_like(shifted)
-        for y in range(h):
-            wavy_aura[y] = np.roll(shifted[y], wave[y])
+        if self._grid_x is None or self._grid_x.shape != (h, w):
+            self._grid_y, self._grid_x = np.indices((h, w), dtype=np.float32)
 
-        blurred_aura = cv2.GaussianBlur(wavy_aura, (21, 21), 0).astype(np.float32) / 255.0
-        body_f = (mask.astype(np.float32) / 255.0)
+        wave = (np.sin(self._grid_y[:, 0] * 0.12 + self.tick * 0.35) * 6.0).astype(np.float32)
+        map_x = (self._grid_x - wave[:, None]) % w
+        wavy_aura = cv2.remap(shifted, map_x, self._grid_y, interpolation=cv2.INTER_NEAREST)
 
-        # Restar el cuerpo interior para que el aura rodee la silueta
+        blurred_aura = cv2.GaussianBlur(wavy_aura, (21, 21), 0).astype(np.float32) * (1.0 / 255.0)
+        body_f = mask.astype(np.float32) * (1.0 / 255.0)
+
         ring = np.clip(blurred_aura - body_f * 0.85, 0.0, 1.0)[..., None]
         aura_color = self.color_outer * (1.0 - ring) + self.color_inner * ring
         aura_layer = aura_color * ring * 1.4
@@ -117,7 +116,7 @@ if __name__ == "__main__":
             if frames:
                 frame = frames[-1]
                 res = effect.apply(frame)
-                a = (res[..., 3:4].astype(np.float32) / 255.0)
+                a = res[..., 3:4].astype(np.float32) / 255.0
                 comp = np.clip(frame.astype(np.float32) + res[..., :3].astype(np.float32) * a, 0, 255).astype(np.uint8)
                 cv2.imshow("Aura de Energia", comp)
             if (cv2.waitKey(1) & 0xFF) == ord("q"):

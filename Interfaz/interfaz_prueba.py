@@ -22,6 +22,133 @@ if TYPE_CHECKING:
     from combinador_efectos import EffectPipeline
 
 
+class CameraChannel:
+    """Encapsula una cámara física o IP/Wi-Fi, su motor multihilo y su propia cadena de efectos."""
+
+    def __init__(self, channel_id: int, name: str, cam_index: int | str = 0):
+        self.channel_id = channel_id
+        self.name = name
+        self.cam_index = cam_index
+        self.engine: VideoEngineThreaded | None = None
+        self.pipeline: EffectPipeline | None = None
+
+        self.mirror_enabled = False
+        self.opacities: dict[str, float] = {}
+        self.last_frame_id = None
+        self.current_frame = None
+
+    def get_pipeline(self) -> EffectPipeline:
+        if self.pipeline is None:
+            from combinador_efectos import EffectPipeline
+            self.pipeline = EffectPipeline()
+        return self.pipeline
+
+    def start(self):
+        if self.engine is None:
+            self.engine = VideoEngineThreaded(
+                src=self.cam_index, width=640, height=480, buffer_size=30
+            ).start()
+            self.last_frame_id = None
+            self.current_frame = None
+            if self.pipeline is not None:
+                self.pipeline.reset()
+
+    def stop(self):
+        if self.engine is not None:
+            self.engine.stop()
+            self.engine = None
+        self.current_frame = None
+
+    def is_running(self) -> bool:
+        return self.engine is not None
+
+    def apply_effects(self, frame):
+        if self.pipeline is None or not self.pipeline.slots:
+            out = frame
+        else:
+            out = self.pipeline.apply(frame)[:, :, :3]
+        if self.mirror_enabled:
+            out = cv2.flip(out, 1)
+        return out
+
+
+class FloatingOutputWindow:
+    """Ventana flotante limpia sin bordes ni controles para proyección o captura externa."""
+
+    def __init__(self, parent_root: tk.Tk, title: str = "SALIDA ESCENARIO"):
+        self.win = tk.Toplevel(parent_root)
+        self.win.title(title)
+        self.win.configure(bg="#000000")
+        self.win.geometry("1280x720+80+80")
+        self.win.overrideredirect(True)
+
+        self.is_fullscreen = False
+        self._drag_x = 0
+        self._drag_y = 0
+        self._photo = None
+
+        self.label = tk.Label(self.win, bg="#000000", bd=0, highlightthickness=0)
+        self.label.pack(fill="both", expand=True)
+
+        # Arrastrar ventana sin barra de título
+        self.label.bind("<ButtonPress-1>", self._start_drag)
+        self.label.bind("<B1-Motion>", self._do_drag)
+
+        # Doble clic o F11 -> pantalla completa | ESC -> ventana flotante
+        self.label.bind("<Double-Button-1>", self.toggle_fullscreen)
+        self.win.bind("<F11>", self.toggle_fullscreen)
+        self.win.bind("<Escape>", self.exit_fullscreen)
+
+    def _start_drag(self, event):
+        if not self.is_fullscreen:
+            self._drag_x = event.x
+            self._drag_y = event.y
+
+    def _do_drag(self, event):
+        if not self.is_fullscreen:
+            x = self.win.winfo_x() + (event.x - self._drag_x)
+            y = self.win.winfo_y() + (event.y - self._drag_y)
+            self.win.geometry(f"+{x}+{y}")
+
+    def toggle_fullscreen(self, _event=None):
+        self.is_fullscreen = not self.is_fullscreen
+        self.win.overrideredirect(not self.is_fullscreen)
+        self.win.attributes("-fullscreen", self.is_fullscreen)
+
+    def exit_fullscreen(self, _event=None):
+        if self.is_fullscreen:
+            self.is_fullscreen = False
+            self.win.attributes("-fullscreen", False)
+            self.win.overrideredirect(True)
+
+    def update_frame(self, frame_bgr):
+        if not self.exists():
+            return
+        w = self.win.winfo_width()
+        h = self.win.winfo_height()
+        if w < 10 or h < 10:
+            w, h = 1280, 720
+
+        fh, fw = frame_bgr.shape[:2]
+        scale = min(w / fw, h / fh)
+        nw, nh = max(1, int(fw * scale)), max(1, int(fh * scale))
+
+        resized = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        self._photo = ImageTk.PhotoImage(image=Image.fromarray(rgb))
+        self.label.configure(image=self._photo)
+
+    def exists(self) -> bool:
+        try:
+            return self.win is not None and self.win.winfo_exists()
+        except tk.TclError:
+            return False
+
+    def close(self):
+        if self.exists():
+            self.win.destroy()
+
+
 class VideoInterface:
     BACKGROUND = "#10131c"
     PANEL = "#191e2a"
@@ -44,25 +171,31 @@ class VideoInterface:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("VIDEO LAB")
-        self.root.geometry("1220x860")
-        self.root.minsize(1040, 820)
+        self.root.title("VIDEO LAB · Multicámara")
+        self.root.geometry("1240x880")
+        self.root.minsize(1060, 820)
         self.root.configure(bg=self.BACKGROUND)
 
-        self.engine = None
+        # Gestión dinámica de X cámaras
+        self.channels: dict[int, CameraChannel] = {}
+        self.next_channel_id = 1
+        self.editing_channel_id: int | None = None
+        self.floating_window: FloatingOutputWindow | None = None
+
         self.preview_image = None
-        self.current_frame = None
         self.video_writer = None
         self.recording_fps = 30.0
         self._recording_started_at: float | None = None
         self._recording_frames_written = 0
-        self._last_frame_id = None
+        self._recording_path = ""
 
         self.key_to_label = {k: v for v, k in self.EFFECT_ITEMS if k is not None}
 
+        # Variables de interfaz vinculadas al canal activo
+        self.edit_channel_var = tk.StringVar()
+        self.live_channel_var = tk.StringVar()
         self.selected_camera = tk.StringVar(value="0")
         self.mirror_enabled = tk.BooleanVar(value=False)
-
         self.target_zone = tk.StringVar(value="body")
 
         self.camera_status = tk.StringVar(value="Conectando con la cámara...")
@@ -71,7 +204,6 @@ class VideoInterface:
         self.recording_status = tk.StringVar(value="Grabación detenida")
         self.performance_text = tk.StringVar(value="Buffer: --/30")
 
-        self.pipeline: EffectPipeline | None = None
         self.chain_vars: dict[str, tk.BooleanVar] = {}
         self.effect_opacities: dict[str, tk.DoubleVar] = {}
         self.selected_effect: str | None = None
@@ -83,8 +215,21 @@ class VideoInterface:
         self._configure_style()
         self._build_layout()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
-        self._start_camera()
+
+        # Atajos 1-9 para cambiar qué cámara se proyecta en la ventana flotante
+        # (solo si no estás escribiendo texto dentro de una caja de URL)
+        for num in range(1, 10):
+            self.root.bind(str(num), lambda e, idx=num - 1: self._on_number_key(e, idx))
+
+        # Crear y arrancar Cámara 1 por defecto
+        self._add_camera_channel(cam_index=0, auto_start=True)
         self.root.after(1, self._update_preview)
+
+    def _on_number_key(self, event, idx: int):
+        # Evitar cambiar de cámara si el usuario está escribiendo una IP con números
+        if isinstance(event.widget, (ttk.Combobox, tk.Entry)):
+            return
+        self._switch_live_by_index(idx)
 
     def _configure_style(self):
         style = ttk.Style()
@@ -98,11 +243,11 @@ class VideoInterface:
 
     def _build_layout(self):
         content = tk.Frame(self.root, bg=self.BACKGROUND)
-        content.pack(fill="both", expand=True, padx=28, pady=(0, 20))
+        content.pack(fill="both", expand=True, padx=28, pady=(12, 20))
         content.columnconfigure(0, weight=1)
         content.rowconfigure(0, weight=1)
 
-        # Panel Izquierdo
+        # --- PANEL IZQUIERDO: MONITOR DE CONTROL + SALIDA FLOTANTE ---
         preview_panel = tk.Frame(content, bg=self.PANEL, padx=16, pady=16)
         preview_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
         preview_panel.rowconfigure(1, weight=1)
@@ -110,8 +255,36 @@ class VideoInterface:
 
         preview_header = tk.Frame(preview_panel, bg=self.PANEL)
         preview_header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        tk.Label(preview_header, text="VISTA DE CÁMARA", bg=self.PANEL, fg="#f4f5fa", font=("Segoe UI", 10, "bold")).pack(side="left")
-        tk.Label(preview_header, textvariable=self.fps_text, bg="#252b39", fg="#bcb4ff", padx=10, pady=5, font=("Segoe UI", 9, "bold")).pack(side="right")
+        tk.Label(preview_header, text="VISTA DE CONTROL", bg=self.PANEL, fg="#f4f5fa", font=("Segoe UI", 10, "bold")).pack(side="left")
+
+        # Controles de Ventana Flotante en la cabecera del monitor
+        floating_controls = tk.Frame(preview_header, bg=self.PANEL)
+        floating_controls.pack(side="right")
+
+        tk.Label(floating_controls, text="Flotante:", bg=self.PANEL, fg="#bcb4ff", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self.live_channel_selector = ttk.Combobox(
+            floating_controls, textvariable=self.live_channel_var, state="readonly", width=18
+        )
+        self.live_channel_selector.pack(side="left", padx=(0, 8))
+        self.live_channel_selector.bind("<<ComboboxSelected>>", self._on_live_channel_selected)
+
+        self.floating_button = tk.Button(
+            floating_controls,
+            text="Proyectar Flotante",
+            command=self._toggle_floating_window,
+            bg=self.ACCENT,
+            fg="white",
+            activebackground="#6757eb",
+            activeforeground="white",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        self.floating_button.pack(side="left", padx=(0, 10))
+
+        tk.Label(floating_controls, textvariable=self.fps_text, bg="#252b39", fg="#bcb4ff", padx=10, pady=5, font=("Segoe UI", 9, "bold")).pack(side="left")
 
         self.preview = tk.Label(preview_panel, text="Esperando señal de vídeo...", bg="#0b0e14", fg=self.MUTED, font=("Segoe UI", 12))
         self.preview.grid(row=1, column=0, sticky="nsew")
@@ -125,14 +298,21 @@ class VideoInterface:
         self.record_indicator.place(x=12, y=8)
         self.record_indicator.place_forget()
 
+        # Barra de conmutación rápida de cámaras para la ventana flotante
+        quick_switch_row = tk.Frame(preview_panel, bg=self.PANEL)
+        quick_switch_row.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        tk.Label(quick_switch_row, text="En vivo (1-9):", bg=self.PANEL, fg=self.MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
+        self.quick_live_buttons = tk.Frame(quick_switch_row, bg=self.PANEL)
+        self.quick_live_buttons.pack(side="left", fill="x", expand=True)
+
         status_row = tk.Frame(preview_panel, bg=self.PANEL)
-        status_row.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        status_row.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         self.status_dot = tk.Label(status_row, text="●", bg=self.PANEL, fg="#e8b451", font=("Segoe UI", 10))
         self.status_dot.pack(side="left", padx=(0, 7))
         tk.Label(status_row, textvariable=self.camera_status, bg=self.PANEL, fg=self.MUTED, font=("Segoe UI", 9), anchor="w").pack(side="left", fill="x", expand=True)
 
         camera_info = tk.Frame(preview_panel, bg=self.PANEL)
-        camera_info.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+        camera_info.grid(row=4, column=0, sticky="ew", pady=(5, 0))
         camera_info.columnconfigure(0, weight=1)
         camera_info.columnconfigure(1, weight=1)
         tk.Label(
@@ -166,7 +346,7 @@ class VideoInterface:
 
         self._create_action_icons()
         action_buttons = tk.Frame(preview_panel, bg=self.PANEL)
-        action_buttons.grid(row=4, column=0, pady=(12, 0))
+        action_buttons.grid(row=5, column=0, pady=(12, 0))
         button_style = {
             "width": 52,
             "height": 52,
@@ -203,6 +383,7 @@ class VideoInterface:
             action_buttons,
             text="Espejo horizontal",
             variable=self.mirror_enabled,
+            command=self._on_mirror_toggled,
             bg=self.PANEL,
             fg="#e5e8f0",
             activebackground=self.PANEL,
@@ -212,8 +393,8 @@ class VideoInterface:
             cursor="hand2",
         ).pack(side="left", padx=(16, 0))
 
-        # Panel Derecho
-        controls = tk.Frame(content, bg=self.PANEL, width=320, padx=18, pady=16)
+        # --- PANEL DERECHO: GESTIÓN DE X CÁMARAS Y EFECTOS POR CANAL ---
+        controls = tk.Frame(content, bg=self.PANEL, width=330, padx=18, pady=16)
         controls.grid(row=0, column=1, sticky="nsew")
         controls.grid_propagate(False)
 
@@ -247,14 +428,38 @@ class VideoInterface:
         )
 
         body = self.controls_body
-        tk.Label(body, text="CÁMARA", bg=self.PANEL, fg="#f4f5fa", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(10, 4))
-        self.camera_selector = ttk.Combobox(body, textvariable=self.selected_camera, values=tuple(str(i) for i in range(6)), state="readonly")
-        self.camera_selector.pack(fill="x", pady=(0, 10))
-        self.camera_selector.bind("<<ComboboxSelected>>", self._change_camera)
 
+        # Bloque Multicámara (Añadir / Quitar / Seleccionar Canal / Índice USB o URL Wi-Fi)
+        cam_header = tk.Frame(body, bg=self.PANEL)
+        cam_header.pack(fill="x", pady=(6, 4))
+        tk.Label(cam_header, text="CANALES DE CÁMARA", bg=self.PANEL, fg="#f4f5fa", font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Button(
+            cam_header, text="- Quitar", command=self._remove_current_channel,
+            bg="#303747", fg="#ee6b72", relief="flat", font=("Segoe UI", 8, "bold"), padx=6, pady=2, cursor="hand2"
+        ).pack(side="right", padx=(4, 0))
+        tk.Button(
+            cam_header, text="+ Añadir", command=lambda: self._add_camera_channel(auto_start=True),
+            bg=self.ACCENT, fg="white", relief="flat", font=("Segoe UI", 8, "bold"), padx=8, pady=2, cursor="hand2"
+        ).pack(side="right")
+
+        self.edit_channel_selector = ttk.Combobox(body, textvariable=self.edit_channel_var, state="readonly")
+        self.edit_channel_selector.pack(fill="x", pady=(0, 6))
+        self.edit_channel_selector.bind("<<ComboboxSelected>>", self._on_edit_channel_selected)
+
+        usb_row = tk.Frame(body, bg=self.PANEL)
+        usb_row.pack(fill="x", pady=(0, 10))
+        tk.Label(usb_row, text="Origen (USB o IP):", bg=self.PANEL, fg=self.MUTED, font=("Segoe UI", 8)).pack(side="left")
+        self.camera_selector = ttk.Combobox(
+            usb_row, textvariable=self.selected_camera, values=tuple(str(i) for i in range(8)), state="normal", width=18
+        )
+        self.camera_selector.pack(side="right")
+        self.camera_selector.bind("<<ComboboxSelected>>", self._change_camera)
+        self.camera_selector.bind("<Return>", self._change_camera)
+
+        # Lista de efectos
         effects_frame = tk.Frame(body, bg=self.PANEL)
         effects_frame.pack(fill="x", pady=(2, 6))
-        tk.Label(effects_frame, text="EFECTOS", bg=self.PANEL, fg="#f4f5fa", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 3))
+        tk.Label(effects_frame, text="EFECTOS DEL CANAL", bg=self.PANEL, fg="#f4f5fa", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 3))
         tk.Label(effects_frame, text="Marca para activar · pulsa el nombre para ajustar", bg=self.PANEL, fg=self.MUTED, font=("Segoe UI", 7)).pack(anchor="w", pady=(0, 3))
         effect_grid = tk.Frame(effects_frame, bg=self.PANEL)
         effect_grid.pack(fill="x")
@@ -342,15 +547,179 @@ class VideoInterface:
         snapshot_draw.polygon(((5, 25), (13, 15), (18, 20), (22, 16), (28, 25)), fill="#7c6cff")
         self._snapshot_icon = ImageTk.PhotoImage(snapshot_icon)
 
-    def _get_pipeline(self) -> EffectPipeline:
-        if self.pipeline is None:
-            from combinador_efectos import EffectPipeline
-            self.pipeline = EffectPipeline()
-        return self.pipeline
+    # -------------------------------------------------------------------------
+    # GESTIÓN DE CANALES (X CÁMARAS)
+    # -------------------------------------------------------------------------
+    def _current_channel(self) -> CameraChannel | None:
+        if self.editing_channel_id is None:
+            return None
+        return self.channels.get(self.editing_channel_id)
 
-    def _reset_all_effects(self):
-        if self.pipeline is not None:
-            self.pipeline.reset()
+    def _parse_camera_source(self, raw: str) -> int | str:
+        val = str(raw).strip()
+        return int(val) if val.isdigit() else val
+
+    def _channel_label(self, ch: CameraChannel) -> str:
+        src_text = f"USB {ch.cam_index}" if isinstance(ch.cam_index, int) else "Wi-Fi"
+        return f"#{ch.channel_id} · {ch.name} ({src_text})"
+
+    def _parse_channel_id(self, label: str) -> int | None:
+        if not label or not label.startswith("#"):
+            return None
+        try:
+            return int(label.split("·")[0].replace("#", "").strip())
+        except ValueError:
+            return None
+
+    def _get_live_channel_id(self) -> int | None:
+        return self._parse_channel_id(self.live_channel_var.get())
+
+    def _add_camera_channel(self, cam_index: int | str | None = None, auto_start: bool = True):
+        cid = self.next_channel_id
+        self.next_channel_id += 1
+
+        if cam_index is None:
+            used_indices = {ch.cam_index for ch in self.channels.values() if isinstance(ch.cam_index, int)}
+            cam_index = next((i for i in range(8) if i not in used_indices), 0)
+
+        ch = CameraChannel(channel_id=cid, name=f"Cámara {cid}", cam_index=cam_index)
+        for _lbl, key in self.EFFECT_ITEMS:
+            if key not in (None, "pipeline"):
+                ch.opacities[key] = 100.0
+
+        self.channels[cid] = ch
+        self._refresh_channel_selectors()
+
+        if len(self.channels) == 1:
+            self.live_channel_var.set(self._channel_label(ch))
+
+        self._select_editing_channel(cid)
+        if auto_start:
+            self._start_camera()
+
+    def _remove_current_channel(self):
+        if len(self.channels) <= 1:
+            messagebox.showinfo("Multicámara", "Debe mantenerse al menos 1 canal de cámara.")
+            return
+
+        cid = self.editing_channel_id
+        if cid is None:
+            return
+        self._stop_recording()
+        ch = self.channels.pop(cid, None)
+        if ch is not None:
+            ch.stop()
+
+        first_id = next(iter(self.channels))
+        self._refresh_channel_selectors()
+        if self._get_live_channel_id() is None:
+            self.live_channel_var.set(self._channel_label(self.channels[first_id]))
+        self._select_editing_channel(first_id)
+
+    def _refresh_channel_selectors(self):
+        labels = [self._channel_label(ch) for ch in self.channels.values()]
+        self.edit_channel_selector["values"] = labels
+        self.live_channel_selector["values"] = labels
+
+        for w in self.quick_live_buttons.winfo_children():
+            w.destroy()
+
+        live_id = self._get_live_channel_id()
+        for idx, ch in enumerate(self.channels.values(), start=1):
+            is_live = ch.channel_id == live_id
+            btn = tk.Button(
+                self.quick_live_buttons,
+                text=f"[{idx}] {ch.name}",
+                command=lambda c_id=ch.channel_id: self._set_live_channel(c_id),
+                bg=self.ACCENT if is_live else "#252b39",
+                fg="white" if is_live else "#e5e8f0",
+                activebackground="#6757eb",
+                activeforeground="white",
+                relief="flat",
+                font=("Segoe UI", 8, "bold"),
+                padx=8,
+                pady=2,
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 5))
+
+    def _select_editing_channel(self, cid: int):
+        ch = self.channels.get(cid)
+        if ch is None:
+            return
+
+        self.editing_channel_id = cid
+        self.edit_channel_var.set(self._channel_label(ch))
+        self.selected_camera.set(str(ch.cam_index))
+        self.mirror_enabled.set(ch.mirror_enabled)
+
+        # Restaurar opacidades y estado de la cadena de este canal en la UI
+        for key, var in self.effect_opacities.items():
+            var.set(ch.opacities.get(key, 100.0))
+
+        self._refresh_chain()
+        self._show_effect_settings(None)
+
+        if ch.is_running():
+            self.camera_status.set(f"{ch.name} ({ch.cam_index}) · captura en tiempo real")
+            self.status_dot.configure(fg="#61d095")
+            self.camera_button.configure(image=self._camera_stop_icon)
+        else:
+            self.preview.configure(image="", text=f"{ch.name} detenida")
+            self.preview_image = None
+            self.camera_status.set(f"{ch.name} detenida")
+            self.status_dot.configure(fg="#929bad")
+            self.fps_text.set("-- FPS · -- × --")
+            self.performance_text.set("Buffer: --/30")
+            self.camera_button.configure(image=self._camera_start_icon)
+
+        self._fps_frames = 0
+        self._fps_started = 0.0
+
+    def _on_edit_channel_selected(self, _event=None):
+        cid = self._parse_channel_id(self.edit_channel_var.get())
+        if cid is not None:
+            self._select_editing_channel(cid)
+
+    def _set_live_channel(self, cid: int):
+        ch = self.channels.get(cid)
+        if ch is not None:
+            self.live_channel_var.set(self._channel_label(ch))
+            self._refresh_channel_selectors()
+
+    def _on_live_channel_selected(self, _event=None):
+        self._refresh_channel_selectors()
+
+    def _switch_live_by_index(self, idx: int):
+        ch_list = list(self.channels.values())
+        if 0 <= idx < len(ch_list):
+            self._set_live_channel(ch_list[idx].channel_id)
+
+    def _on_mirror_toggled(self):
+        ch = self._current_channel()
+        if ch is not None:
+            ch.mirror_enabled = bool(self.mirror_enabled.get())
+
+    # -------------------------------------------------------------------------
+    # VENTANA FLOTANTE LIMPIA (SIN INTERFAZ)
+    # -------------------------------------------------------------------------
+    def _toggle_floating_window(self):
+        if self.floating_window is not None and self.floating_window.exists():
+            self.floating_window.close()
+            self.floating_window = None
+            self.floating_button.configure(text="Proyectar Flotante", bg=self.ACCENT)
+        else:
+            self.floating_window = FloatingOutputWindow(self.root, title="VIDEO LAB · SALIDA FLOTANTE")
+            self.floating_button.configure(text="Cerrar Flotante", bg="#e8873a")
+            self.camera_status.set("Flotante activa (Arrastra para mover · Doble clic / F11 pantalla completa)")
+
+    # -------------------------------------------------------------------------
+    # EFECTOS POR CANAL
+    # -------------------------------------------------------------------------
+    def _get_pipeline(self) -> EffectPipeline:
+        ch = self._current_channel()
+        assert ch is not None
+        return ch.get_pipeline()
 
     def _show_effect_settings(self, key: str | None):
         for child in self.settings_frame.winfo_children():
@@ -490,12 +859,18 @@ class VideoInterface:
     def _update_opacity(self, key: str, value: str, text: tk.StringVar):
         opacity = float(value)
         text.set(f"{opacity:.0f} %")
-        if self.pipeline is not None and key in self.pipeline.chain:
-            self.pipeline.set_opacity(key, opacity / 100.0)
+        ch = self._current_channel()
+        if ch is not None:
+            ch.opacities[key] = opacity
+            if ch.pipeline is not None and key in ch.pipeline.chain:
+                ch.pipeline.set_opacity(key, opacity / 100.0)
 
     def _toggle_pipeline_effect(self, key: str):
+        ch = self._current_channel()
+        if ch is None:
+            return
         try:
-            pipe = self._get_pipeline()
+            pipe = ch.get_pipeline()
             if pipe.toggle(key):
                 pipe.set_opacity(key, self.effect_opacities[key].get() / 100.0)
                 self._show_effect_settings(key)
@@ -503,30 +878,34 @@ class VideoInterface:
                 self._show_effect_settings(key)
             self._refresh_chain(key)
         except Exception as error:
-            self.chain_vars[key].set(key in (self.pipeline.chain if self.pipeline else []))
+            self.chain_vars[key].set(key in (ch.pipeline.chain if ch.pipeline else []))
             messagebox.showerror("Error en combinador", f"No se pudo activar '{key}': {error}")
 
     def _select_effect(self, key: str):
+        ch = self._current_channel()
         self._show_effect_settings(key)
-        if key in (self.pipeline.chain if self.pipeline else []):
+        if ch and ch.pipeline and key in ch.pipeline.chain:
             self._select_chain_row(key)
 
     def _on_chain_select(self, _event=None):
+        ch = self._current_channel()
         selection = self.chain_list.curselection()
-        if selection and self.pipeline is not None:
-            self._show_effect_settings(self.pipeline.chain[selection[0]])
+        if selection and ch and ch.pipeline is not None:
+            self._show_effect_settings(ch.pipeline.chain[selection[0]])
 
     def _select_chain_row(self, key: str):
-        if self.pipeline is None or key not in self.pipeline.chain:
+        ch = self._current_channel()
+        if ch is None or ch.pipeline is None or key not in ch.pipeline.chain:
             return
-        index = self.pipeline.chain.index(key)
+        index = ch.pipeline.chain.index(key)
         self.chain_list.selection_clear(0, tk.END)
         self.chain_list.selection_set(index)
         self.chain_list.activate(index)
 
     def _refresh_chain(self, selected_key: str | None = None):
+        ch = self._current_channel()
         self.chain_list.delete(0, tk.END)
-        chain = self.pipeline.chain if self.pipeline is not None else []
+        chain = ch.pipeline.chain if (ch and ch.pipeline is not None) else []
         for key in chain:
             self.chain_list.insert(tk.END, self.key_to_label[key])
         for key, variable in self.chain_vars.items():
@@ -534,58 +913,58 @@ class VideoInterface:
         if selected_key in chain:
             self._select_chain_row(selected_key)
         self.effect_note.configure(
-            text=f"Cadena activa: {self.pipeline.describe()}" if chain else "Modo original · señal sin filtros"
+            text=f"{ch.name} · Cadena: {ch.pipeline.describe()}" if (ch and chain) else f"{ch.name if ch else ''} · Modo original (sin filtros)"
         )
 
     def _move_selected_effect(self, direction: int):
+        ch = self._current_channel()
         selection = self.chain_list.curselection()
-        if not selection or self.pipeline is None:
+        if not selection or ch is None or ch.pipeline is None:
             return
         old_index = selection[0]
         new_index = old_index + direction
-        if not 0 <= new_index < len(self.pipeline.chain):
+        if not 0 <= new_index < len(ch.pipeline.chain):
             return
-        key = self.pipeline.chain[old_index]
-        self.pipeline.move(key, new_index)
+        key = ch.pipeline.chain[old_index]
+        ch.pipeline.move(key, new_index)
         self._refresh_chain(key)
 
     def _clear_pipeline(self):
-        if self.pipeline is not None:
-            self.pipeline.clear()
+        ch = self._current_channel()
+        if ch is not None and ch.pipeline is not None:
+            ch.pipeline.clear()
         self._refresh_chain()
 
-    def _apply_effect(self, frame):
-        if self.pipeline is None or not self.pipeline.slots:
-            return frame
-        return self.pipeline.apply(frame)[:, :, :3]
-
+    # -------------------------------------------------------------------------
+    # CONTROL DE CÁMARA, GRABACIÓN Y CAPTURA
+    # -------------------------------------------------------------------------
     def _start_camera(self):
+        ch = self._current_channel()
+        if ch is None:
+            return
         try:
-            self.engine = VideoEngineThreaded(src=int(self.selected_camera.get()), width=640, height=480, buffer_size=30).start()
+            ch.cam_index = self._parse_camera_source(self.selected_camera.get())
+            ch.start()
         except Exception as error:
-            self.engine = None
-            self.camera_status.set(f"Error de cámara: {error}")
+            ch.engine = None
+            self.camera_status.set(f"Error de cámara ({ch.name}): {error}")
             self.status_dot.configure(fg="#ee6b72")
             self.camera_button.configure(image=self._camera_start_icon)
             return
 
-        self.camera_status.set("Cámara conectada · captura en tiempo real")
+        self.camera_status.set(f"{ch.name} ({ch.cam_index}) · captura en tiempo real")
         self.status_dot.configure(fg="#61d095")
         self.camera_button.configure(image=self._camera_stop_icon)
-        self._last_frame_id = None
-        self.current_frame = None
-        self._reset_all_effects()
         self._fps_frames = 0
         self._fps_started = 0.0
 
     def _stop_camera(self):
         self._stop_recording()
-        if self.engine is not None:
-            self.engine.stop()
-            self.engine = None
+        ch = self._current_channel()
+        if ch is not None:
+            ch.stop()
         self.preview.configure(image="", text="Cámara detenida")
         self.preview_image = None
-        self.current_frame = None
         self.camera_status.set("Cámara detenida")
         self.status_dot.configure(fg="#929bad")
         self.fps_text.set("-- FPS · -- × --")
@@ -593,44 +972,55 @@ class VideoInterface:
         self.camera_button.configure(image=self._camera_start_icon)
 
     def _toggle_camera(self):
-        if self.engine is None:
+        ch = self._current_channel()
+        if ch is None or not ch.is_running():
             self._start_camera()
         else:
             self._stop_camera()
 
     def _change_camera(self, _event=None):
-        if self.engine is not None:
+        ch = self._current_channel()
+        if ch is None:
+            return
+        if ch.is_running():
             self._stop_camera()
+        ch.cam_index = self._parse_camera_source(self.selected_camera.get())
+        self._refresh_channel_selectors()
+        self.edit_channel_var.set(self._channel_label(ch))
+        if self._get_live_channel_id() == ch.channel_id:
+            self.live_channel_var.set(self._channel_label(ch))
         self._start_camera()
 
     def _save_snapshot(self):
-        if self.current_frame is None:
+        ch = self._current_channel()
+        if ch is None or ch.current_frame is None:
             return
         path = filedialog.asksaveasfilename(defaultextension=".jpg", filetypes=(("Imagen JPEG", "*.jpg"), ("Imagen PNG", "*.png")))
-        if path and cv2.imwrite(path, self.current_frame):
+        if path and cv2.imwrite(path, ch.current_frame):
             self.camera_status.set(f"Captura guardada: {Path(path).name}")
 
     def _toggle_recording(self):
         if self.video_writer is not None:
             self._stop_recording()
             return
-        if self.current_frame is None:
+        ch = self._current_channel()
+        if ch is None or ch.current_frame is None:
             return
 
         path = filedialog.asksaveasfilename(defaultextension=".mp4", filetypes=(("Vídeo MP4", "*.mp4"),))
         if not path:
             return
 
-        h, w = self.current_frame.shape[:2]
+        h, w = ch.current_frame.shape[:2]
         writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), self.recording_fps, (w, h))
         if writer.isOpened():
             self.video_writer = writer
             self._recording_path = path
             self._recording_started_at = time.perf_counter()
             self._recording_frames_written = 0
-            self.recording_status.set("● Grabando")
+            self.recording_status.set(f"● Grabando ({ch.name})")
             self._set_recording_ui(True)
-            self._write_recording_frame()
+            self._write_recording_frame(ch.current_frame)
         else:
             writer.release()
             messagebox.showerror("Error de grabación", "No se pudo crear el archivo de vídeo.")
@@ -652,33 +1042,53 @@ class VideoInterface:
             self.record_button.configure(image=self._record_icon, bg="#303747")
             self.record_indicator.place_forget()
 
-    def _write_recording_frame(self):
-        if self.video_writer is None or self.current_frame is None or self._recording_started_at is None:
+    def _write_recording_frame(self, frame):
+        if self.video_writer is None or frame is None or self._recording_started_at is None:
             return
 
         elapsed = max(0.0, time.perf_counter() - self._recording_started_at)
         target_frames = max(1, math.ceil(elapsed * self.recording_fps - 1e-9))
         frames_due = target_frames - self._recording_frames_written
         for _ in range(frames_due):
-            self.video_writer.write(self.current_frame)
+            self.video_writer.write(frame)
         self._recording_frames_written = target_frames
 
+    # -------------------------------------------------------------------------
+    # BUCLE DE ACTUALIZACIÓN MULTICÁMARA
+    # -------------------------------------------------------------------------
     def _update_preview(self):
         t0 = time.perf_counter()
-        if self.engine is not None:
-            frame_id, frame = self.engine.get_latest_frame_with_id()
-            if frame is not None and frame_id != self._last_frame_id:
-                try:
-                    processed = self._apply_effect(frame)
-                except Exception:
-                    processed = frame
+        edit_id = self.editing_channel_id
+        live_id = self._get_live_channel_id()
+        floating_active = self.floating_window is not None and self.floating_window.exists()
 
-                if self.mirror_enabled.get():
-                    processed = cv2.flip(processed, 1)
+        for cid, ch in list(self.channels.items()):
+            if ch.engine is None:
+                continue
 
-                self.current_frame = processed
-                self._last_frame_id = frame_id
+            frame_id, frame = ch.engine.get_latest_frame_with_id()
+            if frame is None or frame_id == ch.last_frame_id:
+                continue
 
+            is_edit = cid == edit_id
+            is_live = cid == live_id and floating_active
+
+            # Si una cámara no se está viendo ni en el editor ni en la flotante ahora mismo,
+            # procesa 1 de cada 4 frames para mantener sus estelas vivas sin gastar CPU extra.
+            if not is_edit and not is_live and (frame_id % 4 != 0):
+                ch.last_frame_id = frame_id
+                continue
+
+            try:
+                processed = ch.apply_effects(frame)
+            except Exception:
+                processed = cv2.flip(frame, 1) if ch.mirror_enabled else frame
+
+            ch.current_frame = processed
+            ch.last_frame_id = frame_id
+
+            # 1. Monitor de control (canal que estamos editando)
+            if is_edit:
                 self._fps_frames += 1
                 now = time.perf_counter()
                 if self._fps_started == 0.0:
@@ -688,20 +1098,22 @@ class VideoInterface:
                     self._fps_frames = 0
                     self._fps_started = now
 
-                if hasattr(self.engine, "get_buffer_size"):
-                    buf_len = self.engine.get_buffer_size()
+                if hasattr(ch.engine, "get_buffer_size"):
+                    buf_len = ch.engine.get_buffer_size()
                 else:
-                    with self.engine.lock:
-                        buf_len = len(self.engine.buffer)
+                    with ch.engine.lock:
+                        buf_len = len(ch.engine.buffer)
                 self.performance_text.set(f"Buffer: {buf_len}/30")
                 self.fps_text.set(f"{self._display_fps:.0f} FPS · {processed.shape[1]} × {processed.shape[0]}")
 
-                # Renderizado directo BGR -> RGB -> ImageTk (elimina ~11-15 ms de PNG+Base64)
                 rgb = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
                 self.preview_image = ImageTk.PhotoImage(image=Image.fromarray(rgb))
                 self.preview.configure(image=self.preview_image, text="")
+                self._write_recording_frame(processed)
 
-            self._write_recording_frame()
+            # 2. Ventana flotante limpia (canal seleccionado en vivo)
+            if is_live:
+                self.floating_window.update_frame(processed)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         next_delay = max(1, int(33.3 - elapsed_ms))
@@ -709,8 +1121,10 @@ class VideoInterface:
 
     def _close(self):
         self._stop_recording()
-        if self.engine is not None:
-            self.engine.stop()
+        if self.floating_window is not None:
+            self.floating_window.close()
+        for ch in self.channels.values():
+            ch.stop()
         self.root.destroy()
 
 
