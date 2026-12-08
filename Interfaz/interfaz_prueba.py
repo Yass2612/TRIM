@@ -10,7 +10,7 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 from typing import TYPE_CHECKING
 
 import cv2
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -44,7 +44,7 @@ class VideoInterface:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("VIDEO LAB | Procesamiento de vídeo en tiempo real")
+        self.root.title("VIDEO LAB")
         self.root.geometry("1220x860")
         self.root.minsize(1040, 820)
         self.root.configure(bg=self.BACKGROUND)
@@ -97,13 +97,6 @@ class VideoInterface:
         )
 
     def _build_layout(self):
-        header = tk.Frame(self.root, bg=self.BACKGROUND)
-        header.pack(fill="x", padx=28, pady=(18, 12))
-
-        tk.Label(header, text="VIDEO LAB", bg=self.BACKGROUND, fg="#a99fff", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        tk.Label(header, text="Procesamiento de vídeo en tiempo real", bg=self.BACKGROUND, fg="#f4f5fa", font=("Segoe UI", 22, "bold")).pack(anchor="w", pady=(2, 0))
-        tk.Label(header, text="Selecciona efectos, combínalos y ajusta cada uno", bg=self.BACKGROUND, fg=self.MUTED, font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 0))
-
         content = tk.Frame(self.root, bg=self.BACKGROUND)
         content.pack(fill="both", expand=True, padx=28, pady=(0, 20))
         content.columnconfigure(0, weight=1)
@@ -122,6 +115,15 @@ class VideoInterface:
 
         self.preview = tk.Label(preview_panel, text="Esperando señal de vídeo...", bg="#0b0e14", fg=self.MUTED, font=("Segoe UI", 12))
         self.preview.grid(row=1, column=0, sticky="nsew")
+        self.record_indicator = tk.Label(
+            self.preview,
+            text="●",
+            bg="#0b0e14",
+            fg="#ff3b4e",
+            font=("Segoe UI", 16, "bold"),
+        )
+        self.record_indicator.place(x=12, y=8)
+        self.record_indicator.place_forget()
 
         status_row = tk.Frame(preview_panel, bg=self.PANEL)
         status_row.grid(row=2, column=0, sticky="ew", pady=(12, 0))
@@ -129,20 +131,106 @@ class VideoInterface:
         self.status_dot.pack(side="left", padx=(0, 7))
         tk.Label(status_row, textvariable=self.camera_status, bg=self.PANEL, fg=self.MUTED, font=("Segoe UI", 9), anchor="w").pack(side="left", fill="x", expand=True)
 
+        camera_info = tk.Frame(preview_panel, bg=self.PANEL)
+        camera_info.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+        camera_info.columnconfigure(0, weight=1)
+        camera_info.columnconfigure(1, weight=1)
+        tk.Label(
+            camera_info,
+            textvariable=self.recording_status,
+            bg=self.PANEL,
+            fg="#ee6b72",
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+            wraplength=320,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        tk.Label(
+            camera_info,
+            textvariable=self.performance_text,
+            bg=self.PANEL,
+            fg=self.MUTED,
+            font=("Segoe UI", 8),
+            anchor="e",
+        ).grid(row=0, column=1, sticky="e")
+        self.effect_note = tk.Label(
+            camera_info,
+            text="Modo original · señal sin filtros",
+            bg=self.PANEL,
+            fg="#bcb4ff",
+            font=("Segoe UI", 8),
+            wraplength=620,
+            justify="left",
+            anchor="w",
+        )
+        self.effect_note.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+
+        self._create_action_icons()
+        action_buttons = tk.Frame(preview_panel, bg=self.PANEL)
+        action_buttons.grid(row=4, column=0, pady=(12, 0))
+        button_style = {
+            "width": 52,
+            "height": 52,
+            "bg": "#303747",
+            "activebackground": "#41495b",
+            "relief": "flat",
+            "bd": 0,
+            "padx": 0,
+            "pady": 0,
+            "cursor": "hand2",
+        }
+        self.camera_button = tk.Button(
+            action_buttons,
+            image=self._camera_stop_icon,
+            command=self._toggle_camera,
+            **button_style,
+        )
+        self.camera_button.pack(side="left", padx=7)
+        self.record_button = tk.Button(
+            action_buttons,
+            image=self._record_icon,
+            command=self._toggle_recording,
+            **button_style,
+        )
+        self.record_button.pack(side="left", padx=7)
+        self.capture_button = tk.Button(
+            action_buttons,
+            image=self._snapshot_icon,
+            command=self._save_snapshot,
+            **button_style,
+        )
+        self.capture_button.pack(side="left", padx=7)
+        tk.Checkbutton(
+            action_buttons,
+            text="Espejo horizontal",
+            variable=self.mirror_enabled,
+            bg=self.PANEL,
+            fg="#e5e8f0",
+            activebackground=self.PANEL,
+            activeforeground="white",
+            selectcolor="#303747",
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side="left", padx=(16, 0))
+
         # Panel Derecho
         controls = tk.Frame(content, bg=self.PANEL, width=320, padx=18, pady=16)
         controls.grid(row=0, column=1, sticky="nsew")
         controls.grid_propagate(False)
 
-        tk.Label(controls, text="CONTROLES", bg=self.PANEL, fg="#f4f5fa", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-
         controls_view = tk.Frame(controls, bg=self.PANEL)
         controls_view.pack(fill="both", expand=True)
+        controls_view.grid_rowconfigure(0, weight=1)
+        controls_view.grid_columnconfigure(0, weight=1)
         self.controls_canvas = tk.Canvas(controls_view, bg=self.PANEL, highlightthickness=0)
-        controls_scrollbar = ttk.Scrollbar(controls_view, orient="vertical", command=self.controls_canvas.yview)
-        controls_scrollbar.pack(side="right", fill="y")
-        self.controls_canvas.pack(side="left", fill="both", expand=True)
-        self.controls_canvas.configure(yscrollcommand=controls_scrollbar.set)
+        self.controls_canvas.grid(row=0, column=0, sticky="nsew")
+        self.controls_scrollbar = ttk.Scrollbar(
+            controls_view,
+            orient="vertical",
+            command=self.controls_canvas.yview,
+        )
+        self.controls_scrollbar.grid(row=0, column=1, sticky="ns")
+        controls_view.grid_columnconfigure(1, minsize=self.controls_scrollbar.winfo_reqwidth())
+        self.controls_canvas.configure(yscrollcommand=self._update_controls_scrollbar)
         self.controls_body = tk.Frame(self.controls_canvas, bg=self.PANEL)
         controls_window = self.controls_canvas.create_window((0, 0), window=self.controls_body, anchor="nw")
         self.controls_body.bind(
@@ -212,19 +300,47 @@ class VideoInterface:
         self.settings_frame.pack(fill="x")
         self._show_effect_settings(None)
 
-        footer = tk.Frame(controls, bg=self.PANEL)
-        footer.pack(fill="x", side="bottom")
-        self.capture_button = tk.Button(controls, text="Guardar foto", command=self._save_snapshot, bg="#303747", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=6, cursor="hand2")
-        self.capture_button.pack(fill="x", side="bottom", pady=(4, 0))
-        self.record_button = tk.Button(controls, text="Iniciar grabación", command=self._toggle_recording, bg="#bd4651", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=6, cursor="hand2")
-        self.record_button.pack(fill="x", side="bottom", pady=(0, 4))
-        self.camera_button = tk.Button(controls, text="Detener cámara", command=self._toggle_camera, bg=self.ACCENT, fg="white", relief="flat", font=("Segoe UI", 10, "bold"), padx=12, pady=8, cursor="hand2")
-        self.camera_button.pack(fill="x", side="bottom")
-        tk.Checkbutton(footer, text="Espejo horizontal", variable=self.mirror_enabled, bg=self.PANEL, fg="#e5e8f0", activebackground=self.PANEL, activeforeground="white", selectcolor="#303747", font=("Segoe UI", 9)).pack(anchor="w", pady=(6, 0))
-        self.effect_note = tk.Label(footer, text="Modo original · señal sin filtros", bg=self.PANEL, fg="#bcb4ff", font=("Segoe UI", 8), wraplength=275, justify="left")
-        self.effect_note.pack(anchor="w", pady=(6, 4))
-        tk.Label(footer, textvariable=self.performance_text, bg=self.PANEL, fg=self.MUTED, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(0, 2))
-        tk.Label(footer, textvariable=self.recording_status, bg=self.PANEL, fg="#ee6b72", font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
+    def _update_controls_scrollbar(self, first: str, last: str):
+        self.controls_scrollbar.set(first, last)
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            if self.controls_scrollbar.winfo_manager() == "grid":
+                self.controls_scrollbar.grid_remove()
+        elif self.controls_scrollbar.winfo_manager() != "grid":
+            self.controls_scrollbar.grid()
+
+    def _create_action_icons(self):
+        record_icon = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        ImageDraw.Draw(record_icon).ellipse((4, 4, 28, 28), fill="#ff3b4e")
+        self._record_icon = ImageTk.PhotoImage(record_icon)
+
+        stop_icon = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        ImageDraw.Draw(stop_icon).rectangle((8, 8, 24, 24), fill="#ffffff")
+        self._stop_icon = ImageTk.PhotoImage(stop_icon)
+
+        camera_icon = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        camera_draw = ImageDraw.Draw(camera_icon)
+        camera_draw.rounded_rectangle((3, 8, 22, 24), radius=3, fill="#e5e8f0")
+        camera_draw.polygon(((22, 12), (30, 8), (30, 24), (22, 20)), fill="#e5e8f0")
+        camera_draw.ellipse((8, 11, 20, 23), fill="#303747")
+        camera_draw.ellipse((11, 14, 17, 20), fill=self.ACCENT)
+
+        camera_stop_icon = camera_icon.copy()
+        ImageDraw.Draw(camera_stop_icon).rectangle((21, 21, 30, 30), fill="#ff3b4e")
+        self._camera_stop_icon = ImageTk.PhotoImage(camera_stop_icon)
+
+        camera_start_icon = camera_icon.copy()
+        ImageDraw.Draw(camera_start_icon).polygon(
+            ((22, 21), (30, 25), (22, 30)),
+            fill="#61d095",
+        )
+        self._camera_start_icon = ImageTk.PhotoImage(camera_start_icon)
+
+        snapshot_icon = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        snapshot_draw = ImageDraw.Draw(snapshot_icon)
+        snapshot_draw.rounded_rectangle((3, 4, 29, 28), radius=3, outline="#e5e8f0", width=2)
+        snapshot_draw.ellipse((8, 8, 13, 13), fill="#bcb4ff")
+        snapshot_draw.polygon(((5, 25), (13, 15), (18, 20), (22, 16), (28, 25)), fill="#7c6cff")
+        self._snapshot_icon = ImageTk.PhotoImage(snapshot_icon)
 
     def _get_pipeline(self) -> EffectPipeline:
         if self.pipeline is None:
@@ -450,12 +566,12 @@ class VideoInterface:
             self.engine = None
             self.camera_status.set(f"Error de cámara: {error}")
             self.status_dot.configure(fg="#ee6b72")
-            self.camera_button.configure(text="Reintentar cámara")
+            self.camera_button.configure(image=self._camera_start_icon)
             return
 
         self.camera_status.set("Cámara conectada · captura en tiempo real")
         self.status_dot.configure(fg="#61d095")
-        self.camera_button.configure(text="Detener cámara")
+        self.camera_button.configure(image=self._camera_stop_icon)
         self._last_frame_id = None
         self.current_frame = None
         self._reset_all_effects()
@@ -474,7 +590,7 @@ class VideoInterface:
         self.status_dot.configure(fg="#929bad")
         self.fps_text.set("-- FPS · -- × --")
         self.performance_text.set("Buffer: --/30")
-        self.camera_button.configure(text="Iniciar cámara")
+        self.camera_button.configure(image=self._camera_start_icon)
 
     def _toggle_camera(self):
         if self.engine is None:
@@ -513,7 +629,7 @@ class VideoInterface:
             self._recording_started_at = time.perf_counter()
             self._recording_frames_written = 0
             self.recording_status.set("● Grabando")
-            self.record_button.configure(text="Detener grabación", bg="#7f3039")
+            self._set_recording_ui(True)
             self._write_recording_frame()
         else:
             writer.release()
@@ -526,7 +642,15 @@ class VideoInterface:
             self._recording_started_at = None
             self._recording_frames_written = 0
             self.recording_status.set(f"Grabada: {Path(self._recording_path).name}")
-            self.record_button.configure(text="Iniciar grabación", bg="#bd4651")
+            self._set_recording_ui(False)
+
+    def _set_recording_ui(self, is_recording: bool):
+        if is_recording:
+            self.record_button.configure(image=self._stop_icon, bg="#7f3039")
+            self.record_indicator.place(x=12, y=8)
+        else:
+            self.record_button.configure(image=self._record_icon, bg="#303747")
+            self.record_indicator.place_forget()
 
     def _write_recording_frame(self):
         if self.video_writer is None or self.current_frame is None or self._recording_started_at is None:
