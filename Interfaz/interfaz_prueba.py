@@ -2,24 +2,40 @@ from __future__ import annotations
 
 import math
 import sys
+import threading
 import time
 import tkinter as tk
 from collections import deque
+from datetime import datetime
 from pathlib import Path
+from queue import Empty, Queue
 from tkinter import colorchooser, filedialog, messagebox, ttk
 from typing import TYPE_CHECKING
-
-import cv2
-from PIL import Image, ImageDraw, ImageTk
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
-
 if TYPE_CHECKING:
+    import cv2
+    from PIL import Image, ImageDraw, ImageTk
+    from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
     from combinador_efectos import EffectPipeline
+
+
+_runtime_dependencies_loaded = False
+
+
+def _load_runtime_dependencies():
+    global cv2, Image, ImageDraw, ImageTk, VideoEngineThreaded, _runtime_dependencies_loaded
+    if _runtime_dependencies_loaded:
+        return
+
+    import cv2
+    from PIL import Image, ImageDraw, ImageTk
+    from Motor_Y_Captura.Motor_y_Captura_v2 import VideoEngineThreaded
+
+    _runtime_dependencies_loaded = True
 
 
 class CameraChannel:
@@ -44,6 +60,7 @@ class CameraChannel:
         return self.pipeline
 
     def start(self):
+        _load_runtime_dependencies()
         if self.engine is None:
             self.engine = VideoEngineThreaded(
                 src=self.cam_index, width=640, height=480, buffer_size=30
@@ -154,6 +171,7 @@ class VideoInterface:
     PANEL = "#191e2a"
     MUTED = "#929bad"
     ACCENT = "#7c6cff"
+    CAMERA_LOADING_FRAMES = ("◐", "◓", "◑", "◒")
 
     EFFECT_ITEMS = [
         ("Estela", "estela"),
@@ -170,6 +188,7 @@ class VideoInterface:
     ]
 
     def __init__(self, root):
+        _load_runtime_dependencies()
         self.root = root
         self.root.title("VIDEO LAB · Multicámara")
         self.root.geometry("1240x880")
@@ -181,6 +200,13 @@ class VideoInterface:
         self.next_channel_id = 1
         self.editing_channel_id: int | None = None
         self.floating_window: FloatingOutputWindow | None = None
+        self._camera_starting_channels: set[int] = set()
+        self._camera_start_results: Queue[
+            tuple[int, VideoEngineThreaded | None, Exception | None]
+        ] = Queue()
+        self._camera_start_lock = threading.Lock()
+        self._camera_loading_frame = 0
+        self._closing = False
 
         self.preview_image = None
         self.video_writer = None
@@ -606,6 +632,7 @@ class VideoInterface:
         if cid is None:
             return
         self._stop_recording()
+        self._camera_starting_channels.discard(cid)
         ch = self.channels.pop(cid, None)
         if ch is not None:
             ch.stop()
@@ -660,18 +687,31 @@ class VideoInterface:
         self._refresh_chain()
         self._show_effect_settings(None)
 
-        if ch.is_running():
+        if cid in self._camera_starting_channels:
+            symbol = self.CAMERA_LOADING_FRAMES[self._camera_loading_frame]
+            self.preview.configure(
+                image="",
+                text=f"{ch.name} · Cargando cámara... {symbol}",
+                fg="#bcb4ff",
+            )
+            self.camera_status.set(f"{ch.name} · Conectando con la cámara...")
+            self.status_dot.configure(fg="#e8b451")
+            self.camera_button.configure(state=tk.DISABLED)
+            self.camera_selector.configure(state=tk.DISABLED)
+        elif ch.is_running():
             self.camera_status.set(f"{ch.name} ({ch.cam_index}) · captura en tiempo real")
             self.status_dot.configure(fg="#61d095")
-            self.camera_button.configure(image=self._camera_stop_icon)
+            self.camera_button.configure(state=tk.NORMAL, image=self._camera_stop_icon)
+            self.camera_selector.configure(state="normal")
         else:
-            self.preview.configure(image="", text=f"{ch.name} detenida")
+            self.preview.configure(image="", text=f"{ch.name} detenida", fg=self.MUTED)
             self.preview_image = None
             self.camera_status.set(f"{ch.name} detenida")
             self.status_dot.configure(fg="#929bad")
             self.fps_text.set("-- FPS · -- × --")
             self.performance_text.set("Buffer: --/30")
-            self.camera_button.configure(image=self._camera_start_icon)
+            self.camera_button.configure(state=tk.NORMAL, image=self._camera_start_icon)
+            self.camera_selector.configure(state="normal")
 
         self._fps_frames = 0
         self._fps_started = 0.0
@@ -708,6 +748,15 @@ class VideoInterface:
             self.floating_window.close()
             self.floating_window = None
             self.floating_button.configure(text="Proyectar Flotante", bg=self.ACCENT)
+            ch = self._current_channel()
+            if ch is not None:
+                if ch.channel_id in self._camera_starting_channels:
+                    status = f"{ch.name} · Conectando con la cámara..."
+                elif ch.is_running():
+                    status = f"{ch.name} ({ch.cam_index}) · captura en tiempo real"
+                else:
+                    status = f"{ch.name} detenida"
+                self.camera_status.set(status)
         else:
             self.floating_window = FloatingOutputWindow(self.root, title="VIDEO LAB · SALIDA FLOTANTE")
             self.floating_button.configure(text="Cerrar Flotante", bg="#e8873a")
@@ -940,21 +989,98 @@ class VideoInterface:
     # -------------------------------------------------------------------------
     def _start_camera(self):
         ch = self._current_channel()
-        if ch is None:
-            return
-        try:
-            ch.cam_index = self._parse_camera_source(self.selected_camera.get())
-            ch.start()
-        except Exception as error:
-            ch.engine = None
-            self.camera_status.set(f"Error de cámara ({ch.name}): {error}")
-            self.status_dot.configure(fg="#ee6b72")
-            self.camera_button.configure(image=self._camera_start_icon)
+        if ch is None or ch.channel_id in self._camera_starting_channels or self._closing:
             return
 
-        self.camera_status.set(f"{ch.name} ({ch.cam_index}) · captura en tiempo real")
-        self.status_dot.configure(fg="#61d095")
-        self.camera_button.configure(image=self._camera_stop_icon)
+        try:
+            source = self._parse_camera_source(self.selected_camera.get())
+            ch.cam_index = source
+            ch.current_frame = None
+            ch.last_frame_id = None
+            if ch.pipeline is not None:
+                ch.pipeline.reset()
+
+            self._camera_starting_channels.add(ch.channel_id)
+            self._camera_loading_frame = 0
+            self.preview_image = None
+            self.preview.configure(
+                image="",
+                text=f"{ch.name} · Cargando cámara... {self.CAMERA_LOADING_FRAMES[0]}",
+                fg="#bcb4ff",
+            )
+            self.camera_status.set(f"{ch.name} · Conectando con la cámara...")
+            self.status_dot.configure(fg="#e8b451")
+            self.camera_button.configure(state=tk.DISABLED)
+            self.camera_selector.configure(state=tk.DISABLED)
+
+            threading.Thread(
+                target=self._open_camera,
+                args=(ch.channel_id, source),
+                daemon=True,
+            ).start()
+        except Exception as error:
+            self._handle_camera_start_failure(ch, error)
+
+    def _open_camera(self, channel_id: int, source: int | str):
+        engine = None
+        try:
+            engine = VideoEngineThreaded(
+                src=source, width=640, height=480, buffer_size=30
+            ).start()
+            result = (channel_id, engine, None)
+        except Exception as error:
+            result = (channel_id, None, error)
+
+        with self._camera_start_lock:
+            if self._closing:
+                engine_to_stop = engine
+            else:
+                self._camera_start_results.put(result)
+                engine_to_stop = None
+
+        if engine_to_stop is not None:
+            engine_to_stop.stop()
+
+    def _finish_camera_starts(self):
+        while True:
+            try:
+                channel_id, engine, error = self._camera_start_results.get_nowait()
+            except Empty:
+                return
+
+            ch = self.channels.get(channel_id)
+            if ch is None:
+                self._camera_starting_channels.discard(channel_id)
+                if engine is not None:
+                    engine.stop()
+                continue
+
+            if error is not None or engine is None:
+                self._handle_camera_start_failure(
+                    ch,
+                    error or RuntimeError("No se pudo iniciar la cámara."),
+                )
+                continue
+
+            ch.engine = engine
+            ch.last_frame_id = None
+            ch.current_frame = None
+            if ch.pipeline is not None:
+                ch.pipeline.reset()
+
+    def _handle_camera_start_failure(self, ch: CameraChannel, error: Exception):
+        self._camera_starting_channels.discard(ch.channel_id)
+        self.camera_status.set(f"Error de cámara ({ch.name}): {error}")
+        self.status_dot.configure(fg="#ee6b72")
+        if self.editing_channel_id == ch.channel_id:
+            self.camera_button.configure(state=tk.NORMAL, image=self._camera_start_icon)
+            self.camera_selector.configure(state="normal")
+            self.preview.configure(
+                image="",
+                text=f"No se pudo iniciar {ch.name}",
+                fg="#ee6b72",
+            )
+
         self._fps_frames = 0
         self._fps_started = 0.0
 
@@ -963,13 +1089,14 @@ class VideoInterface:
         ch = self._current_channel()
         if ch is not None:
             ch.stop()
-        self.preview.configure(image="", text="Cámara detenida")
+        self.preview.configure(image="", text="Cámara detenida", fg=self.MUTED)
         self.preview_image = None
         self.camera_status.set("Cámara detenida")
         self.status_dot.configure(fg="#929bad")
         self.fps_text.set("-- FPS · -- × --")
         self.performance_text.set("Buffer: --/30")
-        self.camera_button.configure(image=self._camera_start_icon)
+        self.camera_button.configure(state=tk.NORMAL, image=self._camera_start_icon)
+        self.camera_selector.configure(state="normal")
 
     def _toggle_camera(self):
         ch = self._current_channel()
@@ -1007,12 +1134,17 @@ class VideoInterface:
         if ch is None or ch.current_frame is None:
             return
 
-        path = filedialog.asksaveasfilename(defaultextension=".mp4", filetypes=(("Vídeo MP4", "*.mp4"),))
-        if not path:
+        output_dir = PROJECT_ROOT / "Grabaciones"
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            messagebox.showerror("Error de grabación", f"No se pudo crear la carpeta de grabaciones: {error}")
             return
 
+        filename = f"grabacion_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.mp4"
+        path = output_dir / filename
         h, w = ch.current_frame.shape[:2]
-        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), self.recording_fps, (w, h))
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), self.recording_fps, (w, h))
         if writer.isOpened():
             self.video_writer = writer
             self._recording_path = path
@@ -1058,6 +1190,7 @@ class VideoInterface:
     # -------------------------------------------------------------------------
     def _update_preview(self):
         t0 = time.perf_counter()
+        self._finish_camera_starts()
         edit_id = self.editing_channel_id
         live_id = self._get_live_channel_id()
         floating_active = self.floating_window is not None and self.floating_window.exists()
@@ -1069,6 +1202,14 @@ class VideoInterface:
             frame_id, frame = ch.engine.get_latest_frame_with_id()
             if frame is None or frame_id == ch.last_frame_id:
                 continue
+
+            if cid in self._camera_starting_channels:
+                self._camera_starting_channels.discard(cid)
+                if cid == self.editing_channel_id:
+                    self.camera_status.set(f"{ch.name} ({ch.cam_index}) · captura en tiempo real")
+                    self.status_dot.configure(fg="#61d095")
+                    self.camera_button.configure(state=tk.NORMAL, image=self._camera_stop_icon)
+                    self.camera_selector.configure(state="normal")
 
             is_edit = cid == edit_id
             is_live = cid == live_id and floating_active
@@ -1115,22 +1256,108 @@ class VideoInterface:
             if is_live:
                 self.floating_window.update_frame(processed)
 
+        ch = self._current_channel()
+        if ch is not None and ch.channel_id in self._camera_starting_channels:
+            symbol = self.CAMERA_LOADING_FRAMES[self._camera_loading_frame]
+            self.preview.configure(
+                image="",
+                text=f"{ch.name} · Cargando cámara... {symbol}",
+                fg="#bcb4ff",
+            )
+            self._camera_loading_frame = (self._camera_loading_frame + 1) % len(self.CAMERA_LOADING_FRAMES)
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         next_delay = max(1, int(33.3 - elapsed_ms))
         self.root.after(next_delay, self._update_preview)
 
     def _close(self):
+        pending_engines = []
+        with self._camera_start_lock:
+            self._closing = True
+            while True:
+                try:
+                    result = self._camera_start_results.get_nowait()
+                except Empty:
+                    break
+                engine = result[1]
+                if engine is not None:
+                    pending_engines.append(engine)
+
         self._stop_recording()
         if self.floating_window is not None:
             self.floating_window.close()
         for ch in self.channels.values():
             ch.stop()
+        for engine in pending_engines:
+            engine.stop()
         self.root.destroy()
 
 
 def main():
     root = tk.Tk()
-    VideoInterface(root)
+    root.title("VIDEO LAB")
+    root.overrideredirect(True)
+    root.configure(bg=VideoInterface.BACKGROUND)
+
+    splash_width, splash_height = 420, 320
+    screen_width = root.winfo_screenwidth()
+    screen_height = root.winfo_screenheight()
+    splash_x = (screen_width - splash_width) // 2
+    splash_y = (screen_height - splash_height) // 2
+    root.geometry(f"{splash_width}x{splash_height}+{splash_x}+{splash_y}")
+
+    splash = tk.Frame(root, bg=VideoInterface.BACKGROUND)
+    splash.pack(fill="both", expand=True)
+    splash_content = tk.Frame(splash, bg=VideoInterface.BACKGROUND)
+    splash_content.place(relx=0.5, rely=0.5, anchor="center")
+
+    logo = tk.Canvas(
+        splash_content,
+        width=96,
+        height=96,
+        bg=VideoInterface.BACKGROUND,
+        highlightthickness=0,
+    )
+    logo.create_rectangle(8, 24, 66, 72, fill="#e5e8f0", outline="")
+    logo.create_polygon(66, 37, 88, 25, 88, 71, 66, 59, fill=VideoInterface.ACCENT, outline="")
+    logo.create_oval(20, 30, 60, 70, fill="#303747", outline="")
+    logo.create_oval(29, 39, 51, 61, fill=VideoInterface.ACCENT, outline="")
+    logo.create_oval(36, 46, 44, 54, fill="#f4f5fa", outline="")
+    logo.pack(pady=(0, 16))
+
+    tk.Label(
+        splash_content,
+        text="VIDEO LAB",
+        bg=VideoInterface.BACKGROUND,
+        fg="#f4f5fa",
+        font=("Segoe UI", 18, "bold"),
+    ).pack()
+    tk.Label(
+        splash_content,
+        text="Preparando tu espacio creativo...",
+        bg=VideoInterface.BACKGROUND,
+        fg=VideoInterface.MUTED,
+        font=("Segoe UI", 9),
+    ).pack(pady=(8, 0))
+
+    def show_main_interface():
+        try:
+            _load_runtime_dependencies()
+        except ImportError as error:
+            splash.destroy()
+            root.overrideredirect(False)
+            messagebox.showerror(
+                "Error al iniciar",
+                f"No se pudieron cargar las dependencias de la aplicación: {error}",
+            )
+            root.destroy()
+            return
+
+        splash.destroy()
+        root.overrideredirect(False)
+        VideoInterface(root)
+
+    root.after(2000, show_main_interface)
     root.mainloop()
 
 
